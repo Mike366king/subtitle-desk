@@ -1,0 +1,132 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>听字 · 字幕校对台</title><style>*{box-sizing:border-box}body{margin:0;background:#171b24;color:#f4efe3;font:15px/1.48 system-ui,sans-serif;overflow-wrap:anywhere}header{padding:14px clamp(12px,4vw,44px);display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #39434f;background:#1c222c}header strong{font-size:21px}small,.label{font-size:.7rem;letter-spacing:.15em;color:#a9ced6;font-weight:800}main{max-width:1440px;display:grid;grid-template-columns:minmax(0,1.2fr) minmax(282px,1fr);margin:auto;gap:24px;padding:clamp(12px,3vw,34px)}section{min-width:0}.preview{align-self:start}.screen{position:relative;background:#0e1220;border-radius:12px;overflow:hidden;min-height:130px}video{display:block;aspect-ratio:16/9;width:100%;max-height:55vh}#caption{pointer-events:none;text-align:center;position:absolute;bottom:41px;left:6%;right:6%;white-space:pre-line;margin:0;background:#141926c9;color:white;font-size:clamp(14px,2.4vw,24px)}.edit{background:#232c35;padding:18px 20px;border:1px solid #405059;border-radius:12px}.topline,.item{display:flex;align-items:center;justify-content:space-between;gap:8px}h1,h2{margin:5px 0 12px}h1{font:clamp(2rem,5vw,3.7rem)/1.15 Georgia,serif}button,input,textarea{font:inherit;color:inherit;background:#202c36;border:1px solid #586972;border-radius:6px;padding:7px 10px;min-width:0}button{cursor:pointer}button:disabled{opacity:.35}button[aria-pressed=true],#vtt{background:#a9d5d2;color:#17323a;font-weight:750}.file,label{display:block;margin:8px 0}.file input,label input,label textarea{width:100%;display:block;margin-top:4px}.muted,#status,#count{color:#bed0d3}#list{max-height:36vh;overflow:auto}.item{margin:5px 0}.item button:first-child{flex:1;text-align:left;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.dates{display:grid;grid-template-columns:1fr 1fr;gap:8px}.error{color:#ffb0a3}.warning{color:#f7ce89}textarea{resize:vertical;min-height:72px}@media(max-width:700px){main{grid-template-columns:1fr}header strong small{display:none}.edit{padding:12px}}
+</style><script type="module">function timestamp(raw) {
+  const m=String(raw).trim().match(/^(?:(\d{1,4}):)?([0-5]\d):([0-5]\d)[.,](\d{3})$/);
+  if(!m)throw new Error('时间格式应为 00:01:02.345。');
+  return (Number(m[1]??0)*3600+Number(m[2])*60+Number(m[3]))*1000+Number(m[4]);
+}
+function time(ms, comma=false) {
+  if(!Number.isSafeInteger(ms)||ms<0||ms>=36_000_000_000)throw new Error('时间超出支持范围。');
+  const pad=(v,n=2)=>String(v).padStart(n,'0');
+  return pad(Math.floor(ms/3600000))+':'+pad(Math.floor(ms/60000)%60)+':'+pad(Math.floor(ms/1000)%60)+(comma?',':'.')+pad(ms%1000,3);
+}
+function parse(raw) {
+  const str=String(raw).replace(/^\ufeff/,'').replace(/\r\n?/g,'\n').trim();
+  if(!str)throw new Error('字幕文件为空。');
+  const chunks=str.split(/\n[ \t]*\n+/);
+  const web=/^WEBVTT(?:[ \t\n]|$)/.test(chunks[0]);
+  if(web)chunks.shift();
+  const cues=[];let skipped=0;
+  for(const block of chunks) {
+    const lines=block.split('\n');
+    if(web && /^(NOTE(?:\s|$)|STYLE$|REGION$)/.test(lines[0])){skipped++;continue;}
+    const i=lines.findIndex(l=>l.includes('-->'));
+    const match=i>=0&&i<=1&&lines[i].trim().match(/^(\S+)\s+-->\s+(\S+)(?:[ \t]+(.*))?$/);
+    if(!match||!lines.slice(i+1).join('').trim())throw new Error('第 '+(cues.length+1)+' 段无法识别。');
+    cues.push({start:timestamp(match[1]),end:timestamp(match[2]),text:lines.slice(i+1).join('\n'),settings:web?(match[3]??''):''});
+    if(cues.length>1200)throw new Error('最多 1200 段字幕。');
+  }
+  if(!cues.length)throw new Error('找不到字幕段。');
+  return {cues,skipped};
+}
+function issues(cues) {
+  const issues=[];
+  const add=(i,level,message)=>issues.push({i,level,message});
+  let high=-1;
+  for(const [i,c] of cues.entries()){
+    if(!Number.isSafeInteger(c.start)||!Number.isSafeInteger(c.end)||c.start<0||c.end<=c.start)add(i,'error','结束时间必须晚于开始时间。');
+    if(!c.text.trim()||c.text.includes('-->')||/\n[ \t]*\n/.test(c.text.trim()))add(i,'error','正文为空，或包含会破坏字幕格式的空行/时间箭头。');
+    if(i&&c.start<cues[i-1].start)add(i,'error','开始时间没有按顺序排列。');
+    if(c.start<high)add(i,'warning','与较早的字幕时间重叠。');
+    high=Math.max(high,c.end);
+    const duration=c.end-c.start;
+    if(duration>0&&duration<800)add(i,'warning','持续时间低于 0.8 秒。');
+    const visible=c.text.replace(/<[^>]*>/g,'');
+    if(duration>0&&Array.from(visible.replace(/\s/g,'')).length*1000/duration>20)add(i,'warning','阅读速度超过每秒 20 个字符（参考值）。');
+  }
+  return issues;
+}
+function shift(cues, milliseconds) {
+  if(!Number.isSafeInteger(milliseconds))throw new Error('偏移量必须是整数毫秒。');
+  const result=cues.map(c=>({...c,start:c.start+milliseconds,end:c.end+milliseconds}));
+  for(const c of result){time(c.start);time(c.end);}
+  return result;
+}
+function serialize(cues, kind) {
+  if(!['srt','vtt'].includes(kind))throw new Error('未知字幕格式。');
+  if(!cues.length||issues(cues).some(x=>x.level==='error'))throw new Error('先修正字幕错误再导出。');
+  const srt=kind==='srt';
+  return (srt?'':'WEBVTT\n\n')+cues.map((c,i)=>(srt?String(i+1)+'\n':'')+time(c.start,srt)+' --> '+time(c.end,srt)+(!srt&&c.settings?' '+c.settings:'')+'\n'+c.text.trim()).join('\n\n')+'\n';
+}
+
+const e=id=>document.getElementById(id);
+const notice=text=>e('status').textContent=text;
+const history=[];
+const original='WEBVTT\n\n00:00:00.000 --> 00:00:02.500\n先说结论：三分钟就能看懂。\n\n00:00:02.600 --> 00:00:05.800\n第一步，把画面和字幕对上。\n';
+let cues=parse(original).cues, selected=0, videoURL;
+function set(next,index=selected) {
+  history.push(cues);if(history.length>40)history.shift();cues=next;selected=Math.min(index,cues.length-1);draw();caption();
+}
+function caption(){
+  const t=e('video').currentTime*1000;
+  e('caption').textContent=cues.filter(c=>c.start<=t&&c.end>t).map(c=>c.text.replace(/<[^>]*>/g,'')).join('\n');
+}
+function button(label,fn){const b=document.createElement('button');b.textContent=label;b.type='button';b.onclick=fn;return b;}
+function draw(){
+  const list=e('list'),dest=e('editor'), problems=issues(cues);
+  list.replaceChildren();dest.replaceChildren();
+  e('undo').disabled=!history.length;
+  e('count').textContent=cues.length+' 段 · '+problems.filter(p=>p.level==='error').length+' 错误 · '+problems.filter(p=>p.level==='warning').length+' 提醒';
+  const fragment=document.createDocumentFragment();
+  cues.forEach((cue,i)=>{
+    const row=document.createElement('div');row.className='item';
+    const b=button(time(cue.start)+'  '+cue.text,()=>{selected=i;draw();});
+    b.setAttribute('aria-pressed',String(i===selected));
+    const jump=button('定位',()=>{if(e('video').readyState>=1)e('video').currentTime=Math.min(e('video').duration,cue.start/1000);else notice('先打开本地视频再定位。');});
+    row.append(b,jump);fragment.append(row);
+  });
+  list.append(fragment);
+  const cue=cues[selected];if(!cue)return;
+  for(const p of problems.filter(p=>p.i===selected)){
+    const msg=document.createElement('p');msg.className=p.level;msg.textContent=p.message;dest.append(msg);
+  }
+  const start=document.createElement('input'),end=document.createElement('input'),body=document.createElement('textarea');
+  function label(text,input,value){const l=document.createElement('label');l.textContent=text;input.value=value;l.append(input);return l;}
+  const dates=document.createElement('div');dates.className='dates';
+  dates.append(label('开始',start,time(cue.start)),label('结束',end,time(cue.end)));
+  dest.append(dates,label('字幕文字',body,cue.text),button('应用本段修改',()=>{
+    try {const newCue={...cue,start:timestamp(start.value),end:timestamp(end.value),text:body.value.trim()};set(cues.map((c,i)=>i===selected?newCue:c));notice('已应用本段修改。');}
+    catch(err){notice(err.message);}
+  }),document.createTextNode(' '),button('删除本段',()=>{set(cues.filter((_,i)=>i!==selected));notice('已删除，可撤销。');}));
+}
+e('media').onchange=()=>{
+  const f=e('media').files[0];if(!f)return;
+  if(videoURL)URL.revokeObjectURL(videoURL);
+  videoURL=URL.createObjectURL(f);e('video').src=videoURL;
+  notice('已选择本地视频。');
+};
+e('video').ontimeupdate=caption;e('video').onseeked=caption;e('video').onerror=()=>notice('浏览器无法解码此视频；字幕仍可编辑。');
+e('source').onchange=async()=>{
+  const f=e('source').files[0];e('source').value='';
+  if(!f)return;
+  try {if(f.size>1024*1024)throw new Error('字幕文件超过 1 MB。');
+    const from=parse(new TextDecoder('utf-8',{fatal:true}).decode(await f.arrayBuffer()));set(from.cues,0);
+    notice(from.skipped?'已导入字幕；VTT 样式、区域和注释未导入。':'已导入 '+from.cues.length+' 段。');
+  }catch(err){notice('未导入：'+err.message);}
+};
+e('shift').onsubmit=event=>{event.preventDefault();try{set(shift(cues,Number(e('delta').value)));notice('已调整全片时间。');}catch(err){notice(err.message);}};
+e('undo').onclick=()=>{if(history.length){cues=history.pop();selected=Math.min(Math.max(0,selected),cues.length-1);draw();caption();notice('已撤销。');}};
+e('add').onclick=()=>{if(cues.length>=1200){notice('最多 1200 段字幕。');return;}
+  const start=Math.max(0,Math.round(e('video').currentTime*1000));
+  const i=cues.findIndex(c=>c.start>start),n=i<0?cues.length:i;
+  set([...cues.slice(0,n),{start,end:start+1800,text:'新字幕',settings:''},...cues.slice(n)],n);
+};
+for(const kind of ['srt','vtt'])e(kind).onclick=()=>{try{
+  const blob=new Blob([serialize(cues,kind)],{type:'text/plain;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');
+  a.href=url;a.download='captions.'+kind;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);notice('已生成 '+kind.toUpperCase()+'。关闭前请保存。');
+}catch(err){notice(err.message);}};
+draw();caption();
+</script></head>
+<body><header><strong>听字 <small>SUBTITLE DESK</small></strong><div><button id="undo">撤销</button> <button id="srt">导出 SRT</button> <button id="vtt">导出 VTT</button></div></header>
+<main><section class="preview"><p class="label">01 / 播放预览</p><h1>对着画面校字幕</h1><div class="screen"><video id="video" controls playsinline></video><p id="caption"></p></div><label class="file">本地视频 <input id="media" type="file" accept="video/*"></label><label class="file">打开字幕 <input id="source" type="file" accept=".srt,.vtt,text/plain"></label><p class="muted">文件只在浏览器内处理。也可以不加视频，直接改字幕和时间。</p><form id="shift"><label>全片提前 / 延后（毫秒）<input id="delta" type="number" step="1" value="0"></label><button>应用偏移</button></form><p id="status" aria-live="polite"></p></section>
+<section class="edit"><p class="label">02 / 校对清单</p><div class="topline"><h2>字幕段落</h2><button id="add">＋ 新增</button></div><p id="count"></p><div id="list"></div><div id="editor"></div></section></main>
+</body></html>

@@ -1,0 +1,10 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {parse,serialize,timestamp,time,shift,issues} from './captions.mjs';
+const srt='1\r\n00:00:01,200 --> 00:00:03,000\r\n你好\r\n\r\n2\r\n00:00:04,500 --> 00:00:06,010\r\n欢迎回来\r\n';
+test('BOM, CRLF, and SRT clipboard import',()=>{const p=parse('\ufeff'+srt);assert.deepEqual(p.cues.map(x=>x.start),[1200,4500]);});
+test('run same script through SRT and WebVTT',()=>{const p=parse(srt).cues;for(const format of ['srt','vtt'])assert.deepEqual(parse(serialize(p,format)).cues,p);});
+test('WebVTT notes reported and cue settings preserved',()=>{const p=parse('WEBVTT\n\nNOTE a note\n\n00:01.000 --> 00:04.000 align:start\nhello\n');assert.equal(p.skipped,1);assert.match(serialize(p.cues,'vtt'),/align:start/);});
+test('global shift maintains duration and rejects any negative cue',()=>{const p=parse(srt).cues;assert.equal(shift(p,-1200)[0].end,1800);assert.throws(()=>shift(p,-1201));assert.equal(p[0].start,1200);});
+test('invalid cue ordering blocks export',()=>{const p=parse(srt).cues.reverse();assert.ok(issues(p).some(x=>x.level==='error'));assert.throws(()=>serialize(p,'srt'));});
+test('overlap and reading speed are advice, not format errors',()=>{const p=[{start:0,end:500,text:'x'.repeat(20)},{start:250,end:800,text:'B'}];assert.equal(issues(p).length,4);assert.match(serialize(p,'srt'),/00:00:00,250/);});
+test('reject blank or malformed input, enforce timestamp bounds',()=>{assert.throws(()=>parse(''));assert.throws(()=>parse('00:99.900 --> 01:01.000\nhello'));assert.throws(()=>time(-1));assert.equal(timestamp('91:23:59.999'),329039999);});
